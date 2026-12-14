@@ -7,11 +7,14 @@ Groq Chat Proxy - FastAPI
 کلید API گروک روی سرور ذخیره نمی‌شود؛ هر کلاینت کلید خودش را می‌فرستد.
 """
 
+import asyncio
+import json
 import os
+import time
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
@@ -23,6 +26,9 @@ DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "openai/gpt-oss-120b")
 
 # اختیاری: اگر روی سرور تنظیم شود، فقط وقتی کلاینت هیچ کلیدی نفرستاده است استفاده می‌شود
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+
+# فاصله ارسال ping در اتصال WebSocket (برای زنده نگه‌داشتن اتصال و سرویس)
+WS_PING_INTERVAL = float(os.getenv("WS_PING_INTERVAL", "25"))
 
 app = FastAPI(title="Groq Chat Proxy", version="1.0.0")
 
@@ -171,6 +177,175 @@ async def list_models(request: Request):
         return JSONResponse(status_code=resp.status_code, content=resp.json())
     except Exception:
         return JSONResponse(status_code=resp.status_code, content={"error": {"message": resp.text[:2000]}})
+
+
+@app.websocket("/ws")
+async def ws_chat(ws: WebSocket):
+    """اتصال دائمی WebSocket: کلاینت یک بار وصل می‌شود و همه پیام‌ها و
+    استریم‌های پاسخ از روی همین یک اتصال رد و بدل می‌شوند.
+
+    پروتکل پیام‌ها:
+      کلاینت → سرور:
+        {"type": "chat", "api_key": "...", "model": "...", "messages": [...],
+         "temperature": 1, "max_tokens": 800, "reasoning_effort": "low", ...}
+        {"type": "cancel"}                       توقف پاسخ جاری
+        {"type": "ping"}                         تست زنده بودن
+      سرور → کلاینت:
+        {"type": "delta", "content": "..."}      تکه جدید متن پاسخ
+        {"type": "reasoning", "delta": "..."}    تکه جدید زنجیره فکری
+        {"type": "usage", "usage": {...}}        آمار توکن (در صورت وجود)
+        {"type": "done", "ms": 123}              پایان پاسخ
+        {"type": "error", "message": "..."}      خطا
+        {"type": "ping"} / {"type": "pong"}      زنده نگه‌داشتن اتصال
+    """
+    await ws.accept()
+    cancel_event = asyncio.Event()
+    incoming: asyncio.Queue = asyncio.Queue()
+    closed = False
+
+    async def safe_send(obj) -> bool:
+        try:
+            await ws.send_json(obj)
+            return True
+        except Exception:
+            return False
+
+    async def keepalive():
+        try:
+            while True:
+                await asyncio.sleep(WS_PING_INTERVAL)
+                if not await safe_send({"type": "ping"}):
+                    return
+        except Exception:
+            return
+
+    async def reader():
+        """همه پیام‌های ورودی را می‌خواند؛ cancel را بلافاصله ثبت می‌کند
+        تا توقف وسط استریم هم کار کند."""
+        nonlocal closed
+        try:
+            while True:
+                raw = await ws.receive_text()
+                try:
+                    data = json.loads(raw)
+                except Exception:
+                    await safe_send({"type": "error", "message": "Invalid JSON payload"})
+                    continue
+                if not isinstance(data, dict):
+                    await safe_send({"type": "error", "message": "Payload must be a JSON object"})
+                    continue
+                mtype = data.get("type")
+                if mtype == "ping":
+                    await safe_send({"type": "pong"})
+                elif mtype == "cancel":
+                    cancel_event.set()
+                else:
+                    await incoming.put(data)
+        except WebSocketDisconnect:
+            closed = True
+        except Exception:
+            closed = True
+
+    reader_task = asyncio.create_task(reader())
+    ping_task = asyncio.create_task(keepalive())
+
+    try:
+        while not closed:
+            try:
+                data = await asyncio.wait_for(incoming.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            if not isinstance(data, dict) or data.get("type") != "chat":
+                continue
+
+            messages = data.get("messages")
+            if not messages:
+                await safe_send({"type": "error", "message": "'messages' is required"})
+                continue
+
+            api_key = (str(data.get("api_key") or "")).strip() or GROQ_API_KEY
+            if not api_key:
+                await safe_send({"type": "error", "message": "No Groq API key (send 'api_key' in the chat message)"})
+                continue
+
+            payload = {
+                "model": data.get("model") or DEFAULT_MODEL,
+                "messages": messages,
+                "stream": True,  # روی WS همیشه استریم می‌کنیم تا تکه‌ها زنده برسند
+            }
+            reserved = {"type", "api_key", "model", "messages", "stream"}
+            for k, v in data.items():
+                if k in reserved or v is None:
+                    continue
+                payload.setdefault(k, v)  # temperature, max_tokens, reasoning_effort و...
+
+            cancel_event.clear()
+            t0 = time.monotonic()
+
+            try:
+                req = client.build_request(
+                    "POST", f"{GROQ_API_BASE}/chat/completions",
+                    json=payload, headers=key_headers(api_key),
+                )
+                upstream = await client.send(req, stream=True)
+            except httpx.HTTPError as e:
+                if not await safe_send({"type": "error", "message": f"Groq connection error: {e}"}):
+                    break
+                continue
+
+            if upstream.status_code != 200:
+                body = await upstream.aread()
+                await upstream.aclose()
+                msg = f"HTTP {upstream.status_code}"
+                try:
+                    msg = json.loads(body).get("error", {}).get("message") or msg
+                except Exception:
+                    pass
+                if not await safe_send({"type": "error", "message": msg}):
+                    break
+                continue
+
+            try:
+                buf = b""
+                async for chunk in upstream.aiter_bytes():
+                    if cancel_event.is_set():
+                        break
+                    buf += chunk
+                    while b"\n\n" in buf and not cancel_event.is_set():
+                        raw_evt, buf = buf.split(b"\n\n", 1)
+                        for line in raw_evt.decode(errors="replace").split("\n"):
+                            line = line.strip()
+                            if not line.startswith("data:"):
+                                continue
+                            payload_str = line[5:].strip()
+                            if not payload_str or payload_str == "[DONE]":
+                                continue
+                            try:
+                                j = json.loads(payload_str)
+                            except Exception:
+                                continue
+                            choices = j.get("choices") or []
+                            delta = (choices[0].get("delta") if choices else None) or {}
+                            if delta.get("reasoning"):
+                                if not await safe_send({"type": "reasoning", "delta": delta["reasoning"]}):
+                                    return
+                            if delta.get("content"):
+                                if not await safe_send({"type": "delta", "content": delta["content"]}):
+                                    return
+                            usage = j.get("usage") or (j.get("x_groq") or {}).get("usage")
+                            if usage:
+                                if not await safe_send({"type": "usage", "usage": usage}):
+                                    return
+                ms = int((time.monotonic() - t0) * 1000)
+                if cancel_event.is_set():
+                    await safe_send({"type": "cancelled", "ms": ms})
+                else:
+                    await safe_send({"type": "done", "ms": ms})
+            finally:
+                await upstream.aclose()
+    finally:
+        reader_task.cancel()
+        ping_task.cancel()
 
 
 if __name__ == "__main__":
