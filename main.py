@@ -30,6 +30,10 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 # فاصله ارسال ping در اتصال WebSocket (برای زنده نگه‌داشتن اتصال و سرویس)
 WS_PING_INTERVAL = float(os.getenv("WS_PING_INTERVAL", "25"))
 
+# اگر گروک این‌قدر ثانیه هیچ داده‌ای نفرستاد، استریم قطع و خطا به کلاینت اعلام می‌شود
+# (جلوی «گیر کردن برای همیشه» وسط پاسخ را می‌گیرد)
+STREAM_IDLE_TIMEOUT = float(os.getenv("STREAM_IDLE_TIMEOUT", "75"))
+
 app = FastAPI(title="Groq Chat Proxy", version="1.0.0")
 
 # CORS کاملاً باز: هر صفحه HTML از هر دامنه‌ای می‌تواند این پروکسی را صدا بزند
@@ -307,10 +311,44 @@ async def ws_chat(ws: WebSocket):
 
             try:
                 buf = b""
-                async for chunk in upstream.aiter_bytes():
-                    if cancel_event.is_set():
+                stalled = False
+                aiter = upstream.aiter_bytes()
+                while not cancel_event.is_set():
+                    # منتظرِ تکه بعدیِ گروک و درخواست cancel به‌طور هم‌زمان می‌مانیم؛
+                    # هرکدام زودتر رخ داد همان برنده است (cancel وسط stall هم فوری کار می‌کند)
+                    next_task = asyncio.ensure_future(aiter.__anext__())
+                    cancel_task = asyncio.ensure_future(cancel_event.wait())
+                    done_set, _ = await asyncio.wait(
+                        {next_task, cancel_task},
+                        timeout=STREAM_IDLE_TIMEOUT,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+
+                    if cancel_task in done_set:  # کلاینت توقف خواست
+                        next_task.cancel()
                         break
-                    buf += chunk
+
+                    if next_task in done_set:  # تکه جدید رسید
+                        cancel_task.cancel()
+                        try:
+                            chunk = next_task.result()
+                        except StopAsyncIteration:
+                            break
+                        except httpx.HTTPError as e:
+                            stalled = True
+                            await safe_send({"type": "error", "message": f"Groq stream error: {e}"})
+                            break
+                        buf += chunk
+                    else:  # تایم‌اوت: گروک این‌قدر ثانیه هیچ داده‌ای نفرستاد
+                        next_task.cancel()
+                        cancel_task.cancel()
+                        stalled = True
+                        await safe_send({
+                            "type": "error",
+                            "message": f"استریم گروک قطع شد: {int(STREAM_IDLE_TIMEOUT)} ثانیه هیچ داده‌ای نرسید — دوباره بفرست",
+                        })
+                        break
+
                     while b"\n\n" in buf and not cancel_event.is_set():
                         raw_evt, buf = buf.split(b"\n\n", 1)
                         for line in raw_evt.decode(errors="replace").split("\n"):
@@ -339,7 +377,7 @@ async def ws_chat(ws: WebSocket):
                 ms = int((time.monotonic() - t0) * 1000)
                 if cancel_event.is_set():
                     await safe_send({"type": "cancelled", "ms": ms})
-                else:
+                elif not stalled:
                     await safe_send({"type": "done", "ms": ms})
             finally:
                 await upstream.aclose()
