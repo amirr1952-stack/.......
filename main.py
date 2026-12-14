@@ -205,21 +205,38 @@ async def ws_chat(ws: WebSocket):
     await ws.accept()
     cancel_event = asyncio.Event()
     incoming: asyncio.Queue = asyncio.Queue()
+    outbox: asyncio.Queue = asyncio.Queue()
     closed = False
+    peer_gone = False
+    streaming = False  # اگر true باشد، پاسخ در جریان است و ping لازم نیست (خود داده‌ها اتصال را زنده نگه می‌دارند)
 
-    async def safe_send(obj) -> bool:
-        try:
-            await ws.send_json(obj)
-            return True
-        except Exception:
+    # ⋆ مهم‌ترین اصلاح پایداری: همهٔ ارسال‌ها از «یک صف واحد» و «یک تسک» رد می‌شوند.
+    # قبلاً ping دوره‌ای و تکه‌های استریم هم‌زمان مستقیماً ws.send_json را صدا می‌زدند؛
+    # ارسال موازی روی یک WebSocket در uvicorn ایمن نیست و می‌توانست اتصال را وسط
+    # جواب‌های طولانی (بیش از WS_PING_INTERVAL ثانیه) بیندازد.
+    async def writer():
+        nonlocal peer_gone
+        while True:
+            obj = await outbox.get()
+            try:
+                await ws.send_json(obj)
+            except Exception:
+                peer_gone = True
+                return
+
+    def safe_send(obj) -> bool:
+        if peer_gone:
             return False
+        outbox.put_nowait(obj)
+        return True
 
     async def keepalive():
+        nonlocal streaming
         try:
             while True:
                 await asyncio.sleep(WS_PING_INTERVAL)
-                if not await safe_send({"type": "ping"}):
-                    return
+                if not streaming and not peer_gone:
+                    safe_send({"type": "ping"})
         except Exception:
             return
 
@@ -233,14 +250,14 @@ async def ws_chat(ws: WebSocket):
                 try:
                     data = json.loads(raw)
                 except Exception:
-                    await safe_send({"type": "error", "message": "Invalid JSON payload"})
+                    safe_send({"type": "error", "message": "Invalid JSON payload"})
                     continue
                 if not isinstance(data, dict):
-                    await safe_send({"type": "error", "message": "Payload must be a JSON object"})
+                    safe_send({"type": "error", "message": "Payload must be a JSON object"})
                     continue
                 mtype = data.get("type")
                 if mtype == "ping":
-                    await safe_send({"type": "pong"})
+                    safe_send({"type": "pong"})
                 elif mtype == "cancel":
                     cancel_event.set()
                 else:
@@ -252,9 +269,10 @@ async def ws_chat(ws: WebSocket):
 
     reader_task = asyncio.create_task(reader())
     ping_task = asyncio.create_task(keepalive())
+    writer_task = asyncio.create_task(writer())
 
     try:
-        while not closed:
+        while not closed and not peer_gone:
             try:
                 data = await asyncio.wait_for(incoming.get(), timeout=1.0)
             except asyncio.TimeoutError:
@@ -264,14 +282,13 @@ async def ws_chat(ws: WebSocket):
 
             messages = data.get("messages")
             if not messages:
-                await safe_send({"type": "error", "message": "'messages' is required"})
+                safe_send({"type": "error", "message": "'messages' is required"})
                 continue
 
             api_key = (str(data.get("api_key") or "")).strip() or GROQ_API_KEY
             if not api_key:
-                await safe_send({"type": "error", "message": "No Groq API key (send 'api_key' in the chat message)"})
+                safe_send({"type": "error", "message": "No Groq API key (send 'api_key' in the chat message)"})
                 continue
-
             payload = {
                 "model": data.get("model") or DEFAULT_MODEL,
                 "messages": messages,
@@ -291,13 +308,15 @@ async def ws_chat(ws: WebSocket):
                     "POST", f"{GROQ_API_BASE}/chat/completions",
                     json=payload, headers=key_headers(api_key),
                 )
+                streaming = True
                 upstream = await client.send(req, stream=True)
             except httpx.HTTPError as e:
-                if not await safe_send({"type": "error", "message": f"Groq connection error: {e}"}):
-                    break
+                streaming = False
+                safe_send({"type": "error", "message": f"Groq connection error: {e}"})
                 continue
 
             if upstream.status_code != 200:
+                streaming = False
                 body = await upstream.aread()
                 await upstream.aclose()
                 msg = f"HTTP {upstream.status_code}"
@@ -305,15 +324,14 @@ async def ws_chat(ws: WebSocket):
                     msg = json.loads(body).get("error", {}).get("message") or msg
                 except Exception:
                     pass
-                if not await safe_send({"type": "error", "message": msg}):
-                    break
+                safe_send({"type": "error", "message": msg})
                 continue
 
             try:
                 buf = b""
                 stalled = False
                 aiter = upstream.aiter_bytes()
-                while not cancel_event.is_set():
+                while not cancel_event.is_set() and not peer_gone:
                     # منتظرِ تکه بعدیِ گروک و درخواست cancel به‌طور هم‌زمان می‌مانیم؛
                     # هرکدام زودتر رخ داد همان برنده است (cancel وسط stall هم فوری کار می‌کند)
                     next_task = asyncio.ensure_future(aiter.__anext__())
@@ -336,14 +354,14 @@ async def ws_chat(ws: WebSocket):
                             break
                         except httpx.HTTPError as e:
                             stalled = True
-                            await safe_send({"type": "error", "message": f"Groq stream error: {e}"})
+                            safe_send({"type": "error", "message": f"Groq stream error: {e}"})
                             break
                         buf += chunk
                     else:  # تایم‌اوت: گروک این‌قدر ثانیه هیچ داده‌ای نفرستاد
                         next_task.cancel()
                         cancel_task.cancel()
                         stalled = True
-                        await safe_send({
+                        safe_send({
                             "type": "error",
                             "message": f"استریم گروک قطع شد: {int(STREAM_IDLE_TIMEOUT)} ثانیه هیچ داده‌ای نرسید — دوباره بفرست",
                         })
@@ -365,25 +383,24 @@ async def ws_chat(ws: WebSocket):
                             choices = j.get("choices") or []
                             delta = (choices[0].get("delta") if choices else None) or {}
                             if delta.get("reasoning"):
-                                if not await safe_send({"type": "reasoning", "delta": delta["reasoning"]}):
-                                    return
+                                safe_send({"type": "reasoning", "delta": delta["reasoning"]})
                             if delta.get("content"):
-                                if not await safe_send({"type": "delta", "content": delta["content"]}):
-                                    return
+                                safe_send({"type": "delta", "content": delta["content"]})
                             usage = j.get("usage") or (j.get("x_groq") or {}).get("usage")
                             if usage:
-                                if not await safe_send({"type": "usage", "usage": usage}):
-                                    return
+                                safe_send({"type": "usage", "usage": usage})
                 ms = int((time.monotonic() - t0) * 1000)
                 if cancel_event.is_set():
-                    await safe_send({"type": "cancelled", "ms": ms})
-                elif not stalled:
-                    await safe_send({"type": "done", "ms": ms})
+                    safe_send({"type": "cancelled", "ms": ms})
+                elif not stalled and not peer_gone:
+                    safe_send({"type": "done", "ms": ms})
             finally:
+                streaming = False
                 await upstream.aclose()
     finally:
         reader_task.cancel()
         ping_task.cancel()
+        writer_task.cancel()
 
 
 if __name__ == "__main__":
